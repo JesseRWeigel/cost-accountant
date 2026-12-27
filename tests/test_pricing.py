@@ -1,5 +1,6 @@
 """Pricing tests. Every assertion is paired with a control that proves it can fail."""
 import json
+import subprocess
 import pathlib
 import sys
 import tempfile
@@ -84,6 +85,51 @@ class TestMalformedPricingIsRejected(unittest.TestCase):
 
     def test_negative_control_the_real_multipliers_load(self):
         self.assertIsNotNone(Pricing(self._with()))
+
+    def test_negative_or_nonfinite_rates_are_refused(self):
+        for field, value in (("read", -0.1), ("read", float("nan")),
+                             ("write_5m", float("inf")), ("write_1h", float("nan"))):
+            with self.subTest(field=field, value=value), self.assertRaises(PricingError):
+                Pricing(self._with(**{field: value}))
+        for field, value in (("input", -10), ("output", float("nan")),
+                             ("input", float("inf"))):
+            raw = self._with()
+            raw["models"]["m"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(PricingError):
+                Pricing(raw)
+        for value in (-1, float("inf"), float("nan")):
+            raw = self._with()
+            raw["local"] = {"gpu_dollars_per_hour": value}
+            with self.subTest(value=value), self.assertRaises(PricingError):
+                Pricing(raw)
+
+    def test_negative_price_cli_does_not_publish_wrong_total(self):
+        from accountant.recorder import Recorder
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            raw = self._with()
+            raw["models"]["m"]["input"] = -10
+            pricing = root / "pricing.json"
+            pricing.write_text(json.dumps(raw))
+            rec = Recorder(root / "run.jsonl")
+            with rec.stage("synthetic", model="m", measure_gpu=False) as stage:
+                stage.tokens(input=1000000, output=1000000)
+            out = root / "ledger.json"
+            out.write_text("prior ledger")
+            result = subprocess.run([sys.executable, "-m", "accountant.cli", "--pricing",
+                                     str(pricing), "extract", "--stages-from",
+                                     str(root / "run.jsonl"), "--out", str(out)],
+                                    cwd=pathlib.Path(__file__).resolve().parent.parent,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("pricing error:", result.stderr)
+            self.assertEqual(out.read_text(), "prior ledger")
+
+    def test_zero_model_and_gpu_rates_are_valid(self):
+        raw = self._with(read=0)
+        raw["models"]["m"] = {"input": 0, "output": 0}
+        raw["local"] = {"gpu_dollars_per_hour": 0}
+        self.assertEqual(Pricing(raw).price_tokens("m", {"input": 1}).usd, 0)
 
     def test_missing_section_is_refused(self):
         with self.assertRaises(PricingError):
