@@ -19,6 +19,7 @@ also aggregates the unpriced tokens so a gap is visible rather than silently abs
 from __future__ import annotations
 
 import json
+import math
 import pathlib
 from dataclasses import dataclass, field, asdict
 from typing import Dict, Optional
@@ -72,8 +73,11 @@ class Pricing:
             self.mult_read = float(mult["read"])
             self.mult_write_5m = float(mult["write_5m"])
             self.mult_write_1h = float(mult["write_1h"])
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise PricingError(f"{origin}: cache_multipliers is malformed: {exc}") from exc
+        if any(not math.isfinite(v) or v < 0 for v in
+               (self.mult_read, self.mult_write_5m, self.mult_write_1h)):
+            raise PricingError(f"{origin}: cache multipliers must be finite and non-negative")
         # A read multiplier of 1.0 means somebody flattened the cache tiers, which is the
         # exact bug this module exists to prevent. Refuse rather than produce the number.
         if self.mult_read >= 1.0:
@@ -94,12 +98,20 @@ class Pricing:
                 continue
             try:
                 self.models[name] = ModelPrice(float(entry["input"]), float(entry["output"]))
-            except (KeyError, TypeError, ValueError) as exc:
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 raise PricingError(f"{origin}: model {name!r} is malformed: {exc}") from exc
+            price = self.models[name]
+            if any(not math.isfinite(v) or v < 0 for v in (price.input, price.output)):
+                raise PricingError(f"{origin}: model {name!r} rates must be finite and non-negative")
         if not self.models:
             raise PricingError(f"{origin}: no models are priced")
         local = raw.get("local", {})
-        self.gpu_dollars_per_hour = float(local.get("gpu_dollars_per_hour", 0.0))
+        try:
+            self.gpu_dollars_per_hour = float(local.get("gpu_dollars_per_hour", 0.0))
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            raise PricingError(f"{origin}: local GPU rate is malformed: {exc}") from exc
+        if not math.isfinite(self.gpu_dollars_per_hour) or self.gpu_dollars_per_hour < 0:
+            raise PricingError(f"{origin}: local GPU rate must be finite and non-negative")
         self.source = raw.get("source", "unspecified")
         self.retrieved = raw.get("retrieved", "unknown")
 
