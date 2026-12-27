@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 
@@ -16,7 +17,7 @@ from .attribute import attribute
 from .extract import extract_all, find_transcripts
 from .gpu import probe
 from .ledger import build_ledger, load_ledger, write_ledger
-from .pricing import Pricing, PricingError, usd
+from .pricing import DEFAULT_PRICING, Pricing, PricingError, usd
 from .recorder import Recorder
 
 
@@ -28,7 +29,9 @@ def _bar(fraction: float, width: int = 24) -> str:
 
 def cmd_extract(args) -> int:
     pricing = Pricing.load(args.pricing)
+    inputs = [pathlib.Path(args.pricing or DEFAULT_PRICING)]
     if args.stages_from:
+        inputs.append(pathlib.Path(args.stages_from))
         stages = Recorder.read(args.stages_from)
         source = f"recorded stages from {pathlib.Path(args.stages_from).name}"
     else:
@@ -39,6 +42,7 @@ def cmd_extract(args) -> int:
             print("Set COST_ACCOUNTANT_TRANSCRIPTS or pass --transcripts to point at a "
                   "directory of Claude Code .jsonl session files.", file=sys.stderr)
             return 2
+        inputs.extend(files)
         stages = list(extract_all(args.transcripts, limit=args.limit))
         source = f"{len(files) if not args.limit else min(args.limit, len(files))} transcripts"
     if not stages:
@@ -70,6 +74,22 @@ def cmd_extract(args) -> int:
                           label=args.label or source,
                           include_stages=args.include_stages)
     if args.out:
+        # A report destination must not destroy its original evidence or prices.
+        # Check the file identity, not only its pathname: hardlinks and symlinks
+        # are both possible. Include transcripts skipped by --limit as well.
+        try:
+            destination_stat = pathlib.Path(args.out).stat()
+        except FileNotFoundError:
+            destination_stat = None
+        try:
+            if destination_stat is not None and any(
+                os.path.samestat(destination_stat, source.stat()) for source in inputs
+            ):
+                print("refusing to overwrite an input file with the ledger", file=sys.stderr)
+                return 2
+        except OSError as exc:
+            print(f"could not check input file identity: {exc}", file=sys.stderr)
+            return 2
         write_ledger(ledger, args.out)
         print(f"wrote {args.out}: {ledger['totals']['stages']:,} stages, "
               f"{ledger['totals']['artifacts']:,} artifacts, "
